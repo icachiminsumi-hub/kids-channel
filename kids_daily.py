@@ -258,8 +258,9 @@ def background(name):
     k = min(110, th)
     m[:k] = np.linspace(0, 255, k)[:, None]
     cover.paste(t, (0, H - th), Image.fromarray(m))
-    _bgs[name] = cover
-    return cover
+    night = np.asarray(tile.crop((0, 0, tile.width, 10))).mean() < 110
+    _bgs[name] = (cover, night)
+    return _bgs[name]
 
 
 _logo = None
@@ -301,6 +302,45 @@ def paste_bottom(frame, img, cx, bottom, scale=1.0):
         return
     im = img if scale == 1.0 else img.resize((w, h), Image.BILINEAR)
     frame.paste(im, (int(cx - w / 2), int(bottom - h)), im)
+
+
+def draw_sprite(frame, img, x, y, sx=1.0, sy=1.0, ang=0.0, bottom=False, flip=False):
+    w, h = int(img.width * sx), int(img.height * sy)
+    if w < 3 or h < 3:
+        return
+    im = ImageOps.mirror(img) if flip else img
+    if (w, h) != im.size:
+        im = im.resize((w, h), Image.BILINEAR)
+    if abs(ang) > 0.2:
+        im = im.rotate(ang, resample=Image.BICUBIC, expand=True)
+    px = int(max(6, min(W - im.width - 6, x - im.width / 2)))
+    py = int(y - im.height) if bottom else int(y - im.height / 2)
+    frame.paste(im, (px, py), im)
+
+
+def audio_env(mp3, n):
+    """Loudness of the voice for each video frame (0..1), used to make the speaker 'talk'."""
+    try:
+        raw = subprocess.run(["ffmpeg", "-v", "quiet", "-i", str(mp3), "-f", "s16le", "-ac", "1", "-ar", "8000", "-"],
+                             capture_output=True, check=True).stdout
+        a = np.abs(np.frombuffer(raw, dtype=np.int16).astype(np.float32))
+        hop = 8000 // FPS
+        m = len(a) // hop
+        e = a[: m * hop].reshape(m, hop).mean(axis=1)
+        e = np.clip(e / (np.percentile(e, 90) + 1e-6), 0, 1)
+        e = np.convolve(e, [0.25, 0.5, 0.25], mode="same")
+    except Exception:
+        e = np.full(n, 0.5)
+    out = np.zeros(n)
+    out[: min(n, len(e))] = e[:n]
+    return out
+
+
+# Poses of the same friend that can be swapped while they talk (like a stop-motion puppet)
+GROUPS = {"milo": ["milo", "milo_cheer", "milo_thumbs"], "bibi": ["bibi", "bibi_wave", "bibi_joy"],
+          "toto": ["toto", "toto_wave", "toto_hello", "toto_cheer"]}
+HOPPERS = {"milo_jump", "milo_leap", "milo_dash", "bibi_dance", "bibi_joy", "bibi_star", "milo_cheer", "toto_cheer"}
+WALKERS = {"milo_run", "milo_dash", "toto_walk"}
 
 
 # ================= layout =================
@@ -664,7 +704,7 @@ async def tts(text, path, who="milo"):
 
 
 def render_scene(scene, idx, dur, mp3, work, clip, ep_bg):
-    bg = background(scene.get("bg") or ep_bg)
+    bg, night = background(scene.get("bg") or ep_bg)
     props = prop_layout(scene.get("props"))
     busy = bool(props or scene.get("big") or scene.get("logo"))
     chars = char_layout(scene["chars"], busy)
@@ -676,8 +716,11 @@ def render_scene(scene, idx, dur, mp3, work, clip, ep_bg):
     t_item = [0.45 + i * gap for i in range(len(props))]
     sfx = work / f"s{idx}_sfx.wav"
     make_sfx([0.05] + t_item, dur, sfx)
+    n_frames = int(dur * FPS)
+    env = audio_env(mp3, n_frames)
     rng = random.Random(idx)
     stars = [(rng.randint(30, W - 30), rng.randint(40, 120), rng.random() * 6) for _ in range(9)]
+    clouds = [(rng.randint(0, W), rng.randint(110, 330), rng.uniform(0.7, 1.2), rng.uniform(8, 18)) for _ in range(3)]
 
     proc = subprocess.Popen(
         ["ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
@@ -686,10 +729,16 @@ def render_scene(scene, idx, dur, mp3, work, clip, ep_bg):
          "-map", "0:v", "-map", "[a]", "-t", f"{dur:.2f}", "-c:v", "libx264", "-preset", "veryfast",
          "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "44100", "-ac", "2", str(clip)],
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for fi in range(int(dur * FPS)):
+    for fi in range(n_frames):
         t = fi / FPS
         frame = bg.copy()
         d = ImageDraw.Draw(frame)
+        if not night:
+            for x0, y, sc_, sp in clouds:  # drifting clouds
+                x = ((x0 + t * sp) % (W + 400)) - 200
+                for dx, dy, rx, ry in [(-40, 10, 50, 30), (0, -10, 60, 40), (45, 10, 50, 30), (0, 15, 80, 28)]:
+                    d.ellipse([x + (dx - rx) * sc_, y + (dy - ry) * sc_, x + (dx + rx) * sc_, y + (dy + ry) * sc_],
+                              fill=(255, 255, 255))
         for sx, sy, ph in stars:  # twinkling sparkles
             r = 5 + 6 * (0.5 + 0.5 * math.sin(t * 4 + ph))
             d.polygon(star_pts(sx, sy, r), fill=(255, 240, 150))
@@ -699,20 +748,44 @@ def render_scene(scene, idx, dur, mp3, work, clip, ep_bg):
             paste_center(frame, big, W / 2, 170, ease(min(1, t / 0.4)) * (1 + 0.04 * math.sin(t * 8)))
         if cap is not None and t > 0.6:
             paste_center(frame, cap, W / 2, 310, ease(min(1, (t - 0.6) / 0.35)))
-        for i, (key, x, y, mw, mh) in enumerate(props):  # items pop in, then bounce
+        for i, (key, x, y, mw, mh) in enumerate(props):  # items pop in, then float and wiggle
             if t < t_item[i]:
                 continue
             e = t - t_item[i]
             img = scaled(key, mw, mh, cap=3.2)
+            pop = ease(min(1, e / 0.35))
             dy = math.sin(e * 7 + i) * 9 * min(1, e)
-            paste_center(frame, img, x, y + dy, ease(min(1, e / 0.35)))
-        for i, (key, x, h) in enumerate(chars):  # characters bounce
+            draw_sprite(frame, img, x, y + dy, pop, pop, 6 * math.sin(e * 4 + i) * min(1, e))
+        for i, (key, x, h) in enumerate(chars):  # the friends move
+            who_key = key.split("_")[0]
+            speaker = (who_key == scene["who"]) or len(chars) == 1
+            e = float(env[fi]) if speaker else 0.0
+            group = GROUPS.get(who_key, [])
+            if speaker and key in group and len(chars) <= 3:   # swap between poses while talking
+                key = group[(group.index(key) + int(t / 0.6)) % len(group)]
             is_head = key.split("_")[-1] in HEADS
             img = scaled(key, {1: 640, 2: 330, 3: 225}[min(len(chars), 3)], h, cap=3.6 if is_head else 3.0)
-            speaker = (key.split("_")[0] == scene["who"]) or len(chars) == 1
-            bounce = abs(math.sin(t * 5 + i)) * (14 if speaker else 4)
-            sc_ = ease(min(1, max(0.0, (t - 0.05 * i) / 0.4)))
-            paste_bottom(frame, img, x, 1240 - bounce, sc_)
+            en = ease(min(1, max(0.0, (t - 0.08 * i) / 0.55)))          # slide / drop in
+            bx, by = x, 1240.0
+            if x < W / 3 and len(chars) > 1:
+                bx -= (1 - en) * 420
+            elif x > 2 * W / 3 and len(chars) > 1:
+                bx += (1 - en) * 420
+            else:
+                by -= (1 - en) * 760
+            breathe = math.sin(t * 3 + i)
+            sx_, sy_ = 1 + 0.015 * breathe + 0.07 * e, 1 - 0.015 * breathe + 0.05 * e
+            ang = (3 * math.sin(t * 9) * e + 1.5 * math.sin(t * 2.2 + i)) if speaker else 2 * math.sin(t * 2 + i)
+            if key in HOPPERS and speaker:
+                by -= abs(math.sin(t * 5.5)) * 45
+            else:
+                by -= e * 16
+            flip = False
+            if key in WALKERS:
+                bx += 130 * math.sin(t * 1.4)
+                flip = math.cos(t * 1.4) < 0
+                by -= abs(math.sin(t * 7)) * 14
+            draw_sprite(frame, img, bx, by, sx_, sy_, ang, bottom=True, flip=flip)
         proc.stdin.write(frame.tobytes())
     proc.stdin.close()
     if proc.wait() != 0:
