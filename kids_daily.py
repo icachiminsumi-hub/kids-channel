@@ -1,142 +1,653 @@
 """
-Daily kids' Short: builds a 30-40s vertical video (counting / colors / shapes /
-alphabet) and uploads it to YouTube as "made for kids".
+Little Wonder World - daily kids' Short builder + YouTube uploader.
+
+Uses your character sheet (sheet.png: Milo, Bibi, Toto, props, backgrounds, logo)
+to build one animated 30-60 second vertical episode per day from a list of
+21 episodes (counting, colors, feelings, shapes, letters, stories ...), with
+voices, pop sound effects and a cheerful background tune, then uploads it to
+YouTube as "made for kids".
 
 Usage:
-    python kids_daily.py make      # build next video only (check it first!)
-    python kids_daily.py upload    # build next video and upload it
-Requires: ffmpeg + ffprobe on PATH, pip install -r requirements.txt
-Optional: drop royalty-free .mp3 files into ./music for background music.
+    python kids_daily.py make      # build today's episode only (check it first!)
+    python kids_daily.py upload    # build today's episode and upload it
+Requires: ffmpeg + ffprobe on PATH, pip install -r requirements.txt, and
+sheet.png next to this file.
 """
-import asyncio, json, math, subprocess, sys, random
+import asyncio, datetime, math, random, subprocess, sys, wave
 from pathlib import Path
-from PIL import Image, ImageDraw, ImageFont
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageOps
+from scipy import ndimage as ndi
 import edge_tts
 
 ROOT = Path(__file__).parent
 OUT = ROOT / "out"
-STATE = ROOT / "state.json"
-W, H = 1080, 1920
-VOICE = "en-US-AnaNeural"  # child-like voice in edge-tts
+W, H, FPS, SR = 720, 1280, 30, 44100
+INK = (60, 50, 90)
+MIN_SCENE = 3.0
+
+# who says it: (voice, rate, pitch)
+VOICES = {"milo": ("en-US-AnaNeural", "+0%", "+8Hz"),
+          "bibi": ("en-US-JennyNeural", "+6%", "+28Hz"),
+          "toto": ("en-US-GuyNeural", "-12%", "+0Hz")}
 
 PALETTE = {
-    "red": (230, 60, 60), "blue": (60, 120, 230), "yellow": (250, 210, 50),
-    "green": (70, 190, 90), "orange": (250, 140, 40), "purple": (150, 90, 210),
-    "pink": (250, 130, 180), "brown": (150, 100, 60),
+    "red": (230, 60, 60), "blue": (60, 120, 230), "yellow": (250, 200, 30),
+    "green": (60, 175, 80), "orange": (250, 140, 40), "purple": (150, 90, 210),
+    "pink": (250, 110, 170), "brown": (150, 100, 60),
 }
-BGS = [(255, 244, 214), (214, 240, 255), (225, 255, 225), (255, 225, 240)]
+
+_SHEET = None
 
 
-# ---------- topics (add your own here) ----------
-def counting(shape, plural):
-    cols = list(PALETTE.values())
-    scenes = [dict(say=f"Let's count {plural} from one to ten!", big="1 2 3", shape=None)]
-    for n in range(1, 11):
-        scenes.append(dict(say=f"{n}! {n} {plural if n > 1 else shape}.",
-                           big=str(n), shape=(shape, n, cols[n % len(cols)])))
-    scenes.append(dict(say="Great job! See you tomorrow!", big="Yay!", shape=("star", 3, PALETTE["yellow"])))
-    return f"Count to 10 with {plural.title()}!", scenes
+def sheet():
+    global _SHEET
+    if _SHEET is None:
+        p = ROOT / "sheet.png"
+        if not p.exists():
+            raise SystemExit("sheet.png (your character sheet) must be in the same folder as kids_daily.py")
+        _SHEET = Image.open(p).convert("RGB")
+    return _SHEET
 
 
-def colors_topic():
-    scenes = [dict(say="Let's learn our colors!", big="Colors", shape=None)]
-    for name, rgb in PALETTE.items():
-        scenes.append(dict(say=f"{name.title()}! Can you say {name}?", big=name.title(),
-                           shape=("circle", 1, rgb), bg=rgb, text_light=True))
-    scenes.append(dict(say="Great job! See you tomorrow!", big="Yay!", shape=("star", 3, PALETTE["yellow"])))
-    return "Learn Colors for Kids!", scenes
+# ================= cutting sprites out of the character sheet =================
 
 
-def shapes_topic():
-    names = ["circle", "square", "triangle", "star", "heart", "rectangle"]
-    cols = list(PALETTE.values())
-    scenes = [dict(say="Let's learn our shapes!", big="Shapes", shape=None)]
-    for i, s in enumerate(names):
-        scenes.append(dict(say=f"This is a {s}! Can you say {s}?", big=s.title(),
-                           shape=(s, 1, cols[i % len(cols)])))
-    scenes.append(dict(say="Great job! See you tomorrow!", big="Yay!", shape=("star", 3, PALETTE["yellow"])))
-    return "Learn Shapes for Kids!", scenes
+def cut(sheet, box, tol=42, keep=0.25, open_it=2):
+    """Crop a box from the sheet, remove its pastel panel background, trim to the picture."""
+    im = sheet.crop(box).convert("RGB")
+    a = np.asarray(im).astype(int)
+    # reference background colour for each row = median of the pixels at its left/right edges
+    edges = np.concatenate([a[:, :3, :], a[:, -3:, :]], axis=1)
+    ref = np.median(edges, axis=1)[:, None, :]
+    dist = np.abs(a - ref).sum(axis=2)
+    bg_like = dist < tol
+    # also treat near-white as background-like (props sit on white/cream panels)
+    bg_like |= (a.min(axis=2) > 238)
+    mxv, mnv = a.max(axis=2), a.min(axis=2)
+    sat = (mxv - mnv) / np.maximum(mxv, 1)
+    bg_like |= (sat < 0.19) & (mxv > 210)          # pale pastel panel colours
+    bluish = (a[:, :, 2] > a[:, :, 0] + 20) & (a[:, :, 2] >= a[:, :, 1] - 5) & (sat < 0.32) & (mxv > 200)
+    bg_like |= bluish                              # pale blue panel (Bibi)
+    greenish = (a[:, :, 1] >= a[:, :, 0] - 8) & (a[:, :, 1] > a[:, :, 2] + 25) & (sat < 0.36) & (mxv > 205)
+    bg_like |= greenish                            # pale green panel (Toto)
+    solid = ndi.binary_dilation(~bg_like, iterations=2)      # seal small gaps in outlines
+    lab, _ = ndi.label(~solid)
+    border = np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))
+    border = border[border != 0]
+    bg = np.isin(lab, border)
+    bg = ndi.binary_dilation(bg, iterations=2) & bg_like | bg
+    fg = ndi.binary_opening(~bg, iterations=open_it)
+    lab2, n2 = ndi.label(fg)
+    if n2 > 1:
+        sizes = ndi.sum(fg, lab2, range(1, n2 + 1))
+        keep = [i + 1 for i, s in enumerate(sizes) if s >= keep * sizes.max()]
+        fg = np.isin(lab2, keep)
+    fg = ndi.binary_fill_holes(fg) | fg
+    alpha = Image.fromarray((fg * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.7))
+    out = im.convert("RGBA")
+    out.putalpha(alpha)
+    bb = out.getbbox()
+    return out.crop(bb) if bb else out
 
 
-def alphabet_topic():
-    words = ["Apple", "Ball", "Cat", "Dog", "Egg", "Fish", "Goat", "Hat"]
-    scenes = [dict(say="Let's learn our A B Cs!", big="ABC", shape=None)]
-    for w in words:
-        scenes.append(dict(say=f"{w[0]}! {w[0]} is for {w.lower()}.", big=f"{w[0]}{w[0].lower()}",
-                           caption=w, shape=None))
-    scenes.append(dict(say="Great job! See you tomorrow!", big="Yay!", shape=("star", 3, PALETTE["yellow"])))
-    return "ABC Alphabet for Kids!", scenes
+def grid(cols, rows):
+    return [(c[0], r[0], c[1], r[1]) for r in rows for c in cols]
 
 
-TOPICS = [
-    lambda: counting("balloon", "balloons"),
-    colors_topic,
-    lambda: counting("star", "stars"),
-    shapes_topic,
-    lambda: counting("heart", "hearts"),
-    alphabet_topic,
-    lambda: counting("block", "blocks"),
-]
+def sprite_boxes():
+    b = {}
+    b["milo"] = (15, 53, 232, 392)
+    b["bibi"] = (238, 53, 432, 392)
+    b["toto"] = (438, 53, 612, 392)
+    names = ["happy", "laugh", "surprised", "wink", "angry", "sad"]
+    for who, cols, rows, nm in [
+        ("milo", [(616, 727), (727, 832), (832, 936)], [(55, 198), (203, 355)], names),
+        ("bibi", [(945, 1047), (1047, 1150), (1150, 1250)], [(50, 215), (212, 365)],
+         ["happy", "laugh", "sad", "surprised", "joy", "angry"]),
+        ("toto", [(1256, 1347), (1347, 1437), (1437, 1525)], [(70, 218), (222, 368)],
+         ["happy", "laugh", "surprised", "wink", "sad", "starry"]),
+    ]:
+        for n, bx in zip(nm, grid(cols, rows)):
+            b[f"{who}_{n}"] = bx
+    for n, bx in zip(["thumbs", "run", "sit", "cheer"],
+                     [(15, 440, 138, 590), (140, 440, 272, 590), (275, 440, 392, 590), (395, 440, 527, 590)]):
+        b[f"milo_{n}"] = bx
+    for n, bx in zip(["wave", "joy", "carrot", "sit"],
+                     [(20, 595, 138, 745), (150, 595, 277, 745), (290, 595, 397, 745), (420, 595, 542, 745)]):
+        b[f"bibi_{n}"] = bx
+    for n, bx in zip(["wave", "giggle", "walk", "sleep"],
+                     [(15, 746, 138, 840), (145, 746, 268, 840), (275, 746, 397, 840), (400, 746, 548, 840)]):
+        b[f"toto_{n}"] = bx
+    for n, bx in zip(["jump", "dash", "leap"], [(1225, 440, 1335, 548), (1340, 440, 1437, 548), (1437, 440, 1532, 548)]):
+        b[f"milo_{n}"] = bx
+    for n, bx in zip(["dance", "star"], [(1232, 592, 1358, 728), (1372, 592, 1518, 728)]):
+        b[f"bibi_{n}"] = bx
+    for n, bx in zip(["cheer", "heart", "hello"], [(1235, 738, 1342, 842), (1345, 738, 1437, 842), (1440, 738, 1532, 842)]):
+        b[f"toto_{n}"] = bx
+    prop_boxes = {
+        "apple": (555, 447, 637, 537), "strawberry": (637, 447, 717, 537), "grapes": (717, 447, 800, 537), "banana": (800, 447, 902, 537),
+        "star": (555, 540, 637, 617), "heart": (637, 540, 717, 617), "crown": (717, 540, 800, 617), "gift": (800, 540, 902, 617),
+        "lollipop": (560, 620, 635, 730), "ball": (632, 620, 720, 730), "book": (720, 620, 828, 730), "wand": (826, 620, 902, 730),
+        "chest": (562, 732, 672, 842), "key": (672, 732, 738, 842), "diamond": (738, 732, 825, 842), "trophy": (826, 732, 902, 842),
+    }
+    b.update(prop_boxes)
+    fun = {"note_pink": (918, 440, 975, 512), "note_orange": (975, 440, 1032, 512), "note_blue": (1032, 440, 1092, 512),
+           "sparkles": (1103, 438, 1205, 528), "heart_pink": (922, 538, 972, 585), "flower_orange": (985, 538, 1042, 585),
+           "flower_green": (1058, 538, 1115, 585), "flower_purple": (1130, 538, 1195, 585),
+           "butterfly": (918, 588, 1002, 662), "flower_pink": (1018, 592, 1082, 658), "sun": (1090, 572, 1212, 662),
+           "rainbow": (910, 660, 1112, 765), "smile_star": (1128, 758, 1212, 838)}
+    b.update(fun)
+    return b
 
 
-# ---------- drawing ----------
+BACKGROUNDS = {"meadow": (20, 880, 241, 1006), "castle": (246, 856, 466, 1006), "forest": (470, 856, 691, 1006),
+               "river": (697, 856, 916, 1006), "night": (920, 856, 1073, 1006), "rainbow": (1078, 856, 1249, 1006)}
+LOGO = (1258, 853, 1526, 1006)
+
+
+PROP_NAMES = {"apple", "strawberry", "grapes", "banana", "star", "heart", "crown", "gift", "lollipop", "ball", "book", "wand",
+              "chest", "key", "diamond", "trophy", "note_pink", "note_orange", "note_blue", "sparkles", "heart_pink",
+              "flower_orange", "flower_green", "flower_purple", "butterfly", "flower_pink", "sun", "rainbow", "smile_star"}
+
+
+def cut_all(sheet):
+    out = {}
+    for name, box in sprite_boxes().items():
+        if name in PROP_NAMES:
+            out[name] = cut(sheet, box, keep=0.05, open_it=1)
+        else:
+            out[name] = cut(sheet, box)
+    return out
+
+
+_cut_cache = None
+
+
+def sheet_sprites():
+    global _cut_cache
+    if _cut_cache is None:
+        _cut_cache = cut_all(sheet())
+    return _cut_cache
+
+
+# ================= pictures =================
 def font(size):
-    for p in ["C:/Windows/Fonts/arialbd.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    for p in ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "C:/Windows/Fonts/arialbd.ttf",
               "/System/Library/Fonts/Supplemental/Arial Bold.ttf"]:
         if Path(p).exists():
             return ImageFont.truetype(p, size)
     return ImageFont.load_default()
 
 
+def star_pts(cx, cy, r, inner=0.45):
+    pts = []
+    for i in range(10):
+        a = math.pi / 5 * i - math.pi / 2
+        rr = r if i % 2 == 0 else r * inner
+        pts.append((cx + rr * math.cos(a), cy + rr * math.sin(a)))
+    return pts
+
+
 def draw_shape(d, kind, cx, cy, r, fill):
-    k = {"balloon": "circle", "block": "square"}.get(kind, kind)
-    if k == "circle":
+    if kind == "circle":
         d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=fill)
-    elif k == "square":
+    elif kind == "square":
         d.rectangle([cx - r, cy - r, cx + r, cy + r], fill=fill)
-    elif k == "rectangle":
-        d.rectangle([cx - r * 1.4, cy - r * 0.8, cx + r * 1.4, cy + r * 0.8], fill=fill)
-    elif k == "triangle":
+    elif kind == "rectangle":
+        d.rectangle([cx - r * 1.2, cy - r * 0.75, cx + r * 1.2, cy + r * 0.75], fill=fill)
+    elif kind == "triangle":
         d.polygon([(cx, cy - r), (cx - r, cy + r), (cx + r, cy + r)], fill=fill)
-    elif k == "star":
-        pts = []
-        for i in range(10):
-            a = math.pi / 5 * i - math.pi / 2
-            rr = r if i % 2 == 0 else r * 0.45
-            pts.append((cx + rr * math.cos(a), cy + rr * math.sin(a)))
-        d.polygon(pts, fill=fill)
-    elif k == "heart":
+    elif kind == "star":
+        d.polygon(star_pts(cx, cy, r * 1.1), fill=fill)
+    elif kind == "heart":
         d.ellipse([cx - r, cy - r, cx, cy], fill=fill)
         d.ellipse([cx, cy - r, cx + r, cy], fill=fill)
         d.polygon([(cx - r, cy - r * 0.35), (cx + r, cy - r * 0.35), (cx, cy + r)], fill=fill)
 
 
-def make_frame(scene, idx, path):
-    bg = scene.get("bg", BGS[idx % len(BGS)])
-    img = Image.new("RGB", (W, H), bg)
-    d = ImageDraw.Draw(img)
-    light = scene.get("text_light")
-    txt = (255, 255, 255) if light else (60, 50, 90)
-    big = scene["big"]
-    f = font(300 if len(big) <= 3 else 190)
-    d.text((W / 2, 330), big, font=f, fill=txt, anchor="mm")
-    if scene.get("caption"):
-        d.text((W / 2, 1100), scene["caption"], font=font(170), fill=txt, anchor="mm")
-    sh = scene.get("shape")
-    if sh:
-        kind, n, col = sh
-        cols = 1 if n == 1 else (2 if n <= 4 else 3)
+def raw_sprite(key):
+    """key is a sheet sprite name, or 'shape:<kind>:<colour>'."""
+    if key.startswith("shape:"):
+        _, kind, col = key.split(":")
+        img = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+        draw_shape(ImageDraw.Draw(img), kind, 256, 256, 200, PALETTE[col] + (255,))
+        return img.crop(img.getbbox())
+    return sheet_sprites()[key]
+
+
+_scaled = {}
+
+
+def scaled(key, max_w, max_h, cap=3.0):
+    """Sprite resized to fit a box (never enlarged more than `cap` times), cached."""
+    k = (key, int(max_w), int(max_h), cap)
+    if k in _scaled:
+        return _scaled[k]
+    img = raw_sprite(key)
+    s = min(max_w / img.width, max_h / img.height, cap)
+    w, h = max(1, int(img.width * s)), max(1, int(img.height * s))
+    out = img.resize((w, h), Image.LANCZOS)
+    if s > 1.2:
+        out = out.filter(ImageFilter.UnsharpMask(1.5, 70, 3))
+    _scaled[k] = out
+    return out
+
+
+def text_img(text, size, color):
+    f = font(size)
+    d = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
+    l, t, r, b = d.textbbox((0, 0), text, font=f, stroke_width=10)
+    img = Image.new("RGBA", (r - l + 20, b - t + 20), (0, 0, 0, 0))
+    ImageDraw.Draw(img).text((10 - l, 10 - t), text, font=f, fill=tuple(color),
+                             stroke_width=10, stroke_fill=(255, 255, 255))
+    return img
+
+
+_bgs = {}
+
+
+def background(name):
+    if name in _bgs:
+        return _bgs[name]
+    tile = sheet().crop(BACKGROUNDS[name]).convert("RGB")
+    cover = ImageOps.fit(tile, (W, H), Image.LANCZOS).filter(ImageFilter.GaussianBlur(24))
+    th = int(tile.height * W / tile.width)
+    t = tile.resize((W, th), Image.LANCZOS).filter(ImageFilter.UnsharpMask(2, 70, 3))
+    m = np.full((th, W), 255, np.uint8)
+    k = min(110, th)
+    m[:k] = np.linspace(0, 255, k)[:, None]
+    cover.paste(t, (0, H - th), Image.fromarray(m))
+    _bgs[name] = cover
+    return cover
+
+
+_logo = None
+
+
+def logo_img():
+    global _logo
+    if _logo is None:
+        l = sheet().crop((1262, 857, 1522, 1001)).convert("RGBA")
+        l = l.resize((640, int(l.height * 640 / l.width)), Image.LANCZOS)
+        m = Image.new("L", l.size, 0)
+        ImageDraw.Draw(m).rounded_rectangle([0, 0, l.width - 1, l.height - 1], radius=40, fill=255)
+        l.putalpha(m)
+        _logo = l
+    return _logo
+
+
+def ease(p):  # pop in with a little overshoot
+    if p <= 0:
+        return 0.0
+    if p >= 1:
+        return 1.0
+    c1 = 1.70158
+    c3 = c1 + 1
+    return 1 + c3 * (p - 1) ** 3 + c1 * (p - 1) ** 2
+
+
+def paste_center(frame, img, cx, cy, scale=1.0):
+    w, h = int(img.width * scale), int(img.height * scale)
+    if w < 3 or h < 3:
+        return
+    im = img if scale == 1.0 else img.resize((w, h), Image.BILINEAR)
+    frame.paste(im, (int(cx - w / 2), int(cy - h / 2)), im)
+
+
+def paste_bottom(frame, img, cx, bottom, scale=1.0):
+    w, h = int(img.width * scale), int(img.height * scale)
+    if w < 3 or h < 3:
+        return
+    im = img if scale == 1.0 else img.resize((w, h), Image.BILINEAR)
+    frame.paste(im, (int(cx - w / 2), int(bottom - h)), im)
+
+
+# ================= layout =================
+HEADS = {"happy", "laugh", "surprised", "wink", "angry", "sad", "joy", "starry"}
+
+
+def prop_layout(props):
+    """-> list of (key, x, y, max_w, max_h) for the props of a scene."""
+    if not props:
+        return []
+    if isinstance(props, list):  # a row of different things
+        k = len(props)
+        size = min(200, 640 // k - 20)
+        return [(p[0], W * (i + 0.5) / k, 520, size, size) for i, p in enumerate(props)]
+    key, n = props[0], props[1]
+    mode = props[2] if len(props) > 2 else None
+    if n == 1:
+        size = {"big": 440, "small": 130}.get(mode, 340)
+        return [(key, W / 2, 520, size * 1.6, size)]
+    if n <= 3:
+        gx, size, cols = 230, 200, n
+        rows = 1
+    elif n <= 6:
+        gx, gy, size, cols = 200, 175, 165, 3
         rows = math.ceil(n / cols)
-        r = 330 if n == 1 else (150 if n <= 4 else 115)
-        gx, gy = r * 2.5, r * 2.4
-        x0 = W / 2 - (cols - 1) * gx / 2
-        y0 = 1180 - (rows - 1) * gy / 2
-        for i in range(n):
-            draw_shape(d, kind, x0 + (i % cols) * gx, y0 + (i // cols) * gy, r, col)
-    img.save(path)
+    else:
+        gx, gy, size, cols = 135, 135, 125, 5
+        rows = math.ceil(n / cols)
+    gy = 175 if n > 3 and n <= 6 else 135
+    y0 = 520 - (rows - 1) * gy / 2
+    out = []
+    for i in range(n):
+        r, c = divmod(i, cols)
+        in_row = cols if r < rows - 1 else n - r * cols
+        out.append((key, W / 2 - (in_row - 1) * gx / 2 + c * gx, y0 + r * gy, size, size))
+    return out
 
 
-# ---------- audio / video ----------
+def char_layout(chars, busy):
+    n = len(chars)
+    base = {1: 560, 2: 470, 3: 380}[min(n, 3)]
+    if busy:
+        base = int(base * 0.88)
+    xs = {1: [360], 2: [195, 525], 3: [120, 360, 600]}[min(n, 3)]
+    if n == 2:
+        order = {"L": 0, "R": 1}
+        xs = [195, 525]
+        return [(c[0], xs[order.get(c[1], i)], base) for i, c in enumerate(chars)]
+    return [(c[0], xs[i], base) for i, c in enumerate(chars)]
+
+
+# ================= sound =================
+def write_wav(path, data):
+    pcm = (np.clip(data, -1, 1) * 32767).astype(np.int16)
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(pcm.tobytes())
+
+
+def add_at(buf, snd, start):
+    s = int(start * SR)
+    if s >= len(buf):
+        return
+    seg = snd[: len(buf) - s]
+    buf[s: s + len(seg)] += seg
+
+
+def pop_sound(f0, f1, length=0.14):
+    t = np.arange(int(SR * length)) / SR
+    f = f0 + (f1 - f0) * (t / length)
+    return np.sin(2 * np.pi * np.cumsum(f) / SR) * np.exp(-t * 22) * 0.6
+
+
+def make_sfx(times, dur, path):
+    buf = np.zeros(int(SR * dur))
+    for k, ts in enumerate(times):
+        add_at(buf, pop_sound(500 + (k % 5) * 60, 900 + (k % 5) * 80), ts)
+    write_wav(path, buf)
+
+
+def make_music(path, seconds=64):
+    chords = [(261.63, 329.63, 392.00, 523.25), (349.23, 440.00, 523.25, 698.46),
+              (392.00, 493.88, 587.33, 783.99), (261.63, 329.63, 392.00, 523.25)]
+    pattern, step = [0, 1, 2, 1, 0, 1, 2, 3], 0.25
+
+    def note(f, length=0.5, decay=7):
+        t = np.arange(int(SR * length)) / SR
+        return (np.sin(2 * np.pi * f * t) + 0.25 * np.sin(4 * np.pi * f * t)) * np.exp(-t * decay)
+
+    buf = np.zeros(int(SR * seconds))
+    pos = 0.0
+    while pos < seconds - 2:
+        for ch in chords:
+            for k in range(8):
+                add_at(buf, note(ch[pattern[k]]) * 0.35, pos + k * step)
+            add_at(buf, note(ch[0] / 2, 0.9, 4) * 0.5, pos)
+            add_at(buf, note(ch[0] / 2, 0.9, 4) * 0.4, pos + 1.0)
+            pos += 2.0
+    write_wav(path, buf / max(1e-6, np.abs(buf).max()) * 0.8)
+
+
+# ================= episodes =================
+ROT = [0]  # speaker rotation, changes each time the 21 episodes start over
+
+
+def spk(i):
+    return ["milo", "bibi", "toto"][(i + ROT[0]) % 3]
+
+
+def sc(who, say, chars=None, props=None, big=None, tc=None, caption=None, logo=False, bg=None):
+    return dict(who=who, say=say, chars=chars if chars is not None else [(who, "C")],
+                props=props, big=big, tc=tc, caption=caption, logo=logo, bg=bg)
+
+
+def intro():
+    return sc("milo", "Hi friends! Welcome to Little Wonder World!", logo=True,
+              chars=[("milo_cheer", "L"), ("bibi_wave", "C"), ("toto_wave", "R")])
+
+
+def outro():
+    return sc("bibi", "Great job, friends! See you tomorrow!", props=[("sparkles", 1)],
+              chars=[("milo_cheer", "L"), ("bibi_dance", "C"), ("toto_cheer", "R")])
+
+
+def counting(title, bg, prop, one, many, upto):
+    s = [intro(), sc("milo", f"Let's count {many}!", props=(prop, upto))]
+    for n in range(1, upto + 1):
+        s.append(sc(spk(n), f"{n}! {n} {many if n > 1 else one}!", props=(prop, n), big=str(n)))
+    s.append(sc("toto", "Let's count again, nice and slow!", props=(prop, upto), big=str(upto)))
+    s.append(sc("bibi", f"{upto} {many}! Let's clap {upto} times!", props=(prop, upto), big=str(upto)))
+    s.append(outro())
+    return title, bg, s
+
+
+def colors(title, bg, items):
+    s = [intro(), sc("bibi", "Let's learn our colors!")]
+    for i, (name, prop) in enumerate(items):
+        s.append(sc(spk(i + 1), f"{name.title()}! Can you say {name}?", props=(prop, 1),
+                    big=name.title(), tc=PALETTE[name]))
+    names = ", ".join(n for n, _ in items[:-1]) + ", and " + items[-1][0]
+    s.append(sc("milo", f"{names}! What lovely colors!", props=[(p, 1) for _, p in items[:4]]))
+    s.append(outro())
+    return title, bg, s
+
+
+FEEL = {"happy": "I am happy! Show me a big smile!", "laugh": "I am laughing! Ha ha ha!",
+        "surprised": "I am surprised! Oh!", "wink": "I can wink! Can you wink?",
+        "angry": "I feel angry. Grr! Let's take a deep breath.", "sad": "I feel sad. It is okay to feel sad.",
+        "joy": "I am so excited! Hooray!", "starry": "Wow! Everything is sparkly!"}
+FEEL_SETS = {"milo": ["happy", "laugh", "surprised", "wink", "angry", "sad"],
+             "bibi": ["happy", "laugh", "surprised", "joy", "angry", "sad"],
+             "toto": ["happy", "laugh", "surprised", "wink", "starry", "sad"]}
+
+
+def feelings(title, bg, who):
+    s = [intro(), sc("bibi", "Let's learn about feelings!")]
+    for f in FEEL_SETS[who]:
+        s.append(sc(who, FEEL[f], chars=[(f"{who}_{f}", "C")], big=f.title()))
+    s.append(sc("milo", "How do you feel today? Tell your friends!",
+                chars=[("milo_happy", "L"), ("bibi_happy", "C"), ("toto_happy", "R")]))
+    s.append(outro())
+    return title, bg, s
+
+
+def shapes(title, bg):
+    names = [("circle", "red"), ("square", "blue"), ("triangle", "green"),
+             ("star", "yellow"), ("heart", "pink"), ("rectangle", "orange")]
+    s = [intro(), sc("toto", "Let's learn our shapes!")]
+    for i, (sh, col) in enumerate(names):
+        s.append(sc(spk(i), f"This is a {sh}! Can you say {sh}?", props=(f"shape:{sh}:{col}", 1),
+                    big=sh.title(), tc=PALETTE[col]))
+    s.append(sc("bibi", "Circle, square, triangle, and star! Great shapes!",
+                props=[(f"shape:{a}:{b}", 1) for a, b in names[:4]]))
+    s.append(outro())
+    return title, bg, s
+
+
+def letters(title, bg, items):
+    s = [intro(), sc("milo", "Let's learn some letters!")]
+    for i, (L, prop, word) in enumerate(items):
+        s.append(sc(spk(i), f"{L}! {L} is for {word.lower()}!", props=(prop, 1), big=f"{L}{L.lower()}",
+                    caption=word))
+    s.append(outro())
+    return title, bg, s
+
+
+# ---- story episodes ----
+def treasure():
+    s = [intro(),
+         sc("milo", "Look, a treasure map! Let's find the treasure!",
+            chars=[("milo_run", "L"), ("bibi_wave", "R")]),
+         sc("bibi", "Hop, hop, hop! I see a shiny key!", props=("key", 1)),
+         sc("toto", "Slowly, slowly. I see a big treasure chest!", props=("chest", 1)),
+         sc("milo", "Let's open it! One, two, three!", props=("chest", 1), big="1 2 3"),
+         sc("bibi", "Wow! A sparkling diamond!", props=("diamond", 1)),
+         sc("toto", "And a golden trophy!", props=("trophy", 1)),
+         sc("milo", "We found a crown too!", props=("crown", 1)),
+         sc("bibi", "The best treasure is friends!", chars=[("milo_cheer", "L"), ("bibi_dance", "C"), ("toto_cheer", "R")]),
+         outro()]
+    return "Treasure Hunt Adventure!", "forest", s
+
+
+def sharing():
+    s = [intro(),
+         sc("milo", "I have three apples!", props=("apple", 3), big="3"),
+         sc("bibi", "Hello Milo! Can I have an apple please?", chars=[("milo_thumbs", "L"), ("bibi_sit", "R")]),
+         sc("milo", "Of course! One for Bibi!", props=("apple", 1), big="1"),
+         sc("toto", "May I have one too, please?", chars=[("milo_thumbs", "L"), ("toto_hello", "R")]),
+         sc("milo", "Sure! One for Toto!", props=("apple", 1), big="1"),
+         sc("milo", "And one for me! Yum yum!", props=("apple", 1), big="1"),
+         sc("bibi", "Three apples, three friends!", props=("apple", 3), big="3"),
+         sc("toto", "Sharing makes everyone happy!", chars=[("toto_heart", "C")]),
+         outro()]
+    return "Sharing is Caring!", "meadow", s
+
+
+def dance():
+    s = [intro(),
+         sc("milo", "Let's move our bodies!", chars=[("milo_cheer", "C")]),
+         sc("milo", "Clap, clap, clap your hands!", chars=[("milo_cheer", "C")]),
+         sc("milo", "Jump, jump, jump!", chars=[("milo_jump", "C")]),
+         sc("milo", "Run, run, run!", chars=[("milo_run", "C")]),
+         sc("bibi", "Hop and dance like me!", chars=[("bibi_dance", "C")]),
+         sc("toto", "Walk nice and slow like me.", chars=[("toto_walk", "C")]),
+         sc("toto", "Now wave hello!", chars=[("toto_hello", "C")]),
+         sc("milo", "Now sit down and rest.", chars=[("milo_sit", "C")]),
+         sc("bibi", "That was so much fun!", chars=[("bibi_joy", "C")]),
+         outro()]
+    return "Dance and Move!", "meadow", s
+
+
+def opposites():
+    s = [intro(),
+         sc("bibi", "Let's learn opposites!"),
+         sc("bibi", "Bibi is fast!", chars=[("bibi_dance", "C")], big="Fast"),
+         sc("toto", "Toto is slow.", chars=[("toto_walk", "C")], big="Slow"),
+         sc("milo", "This crown is big!", props=("crown", 1, "big"), big="Big"),
+         sc("milo", "This crown is small!", props=("crown", 1, "small"), big="Small"),
+         sc("milo", "I am happy!", chars=[("milo_happy", "C")], big="Happy"),
+         sc("milo", "I am sad.", chars=[("milo_sad", "C")], big="Sad"),
+         sc("bibi", "In the day, the sun is up!", props=("sun", 1), big="Day"),
+         dict(sc("toto", "At night, we sleep. Shh.", chars=[("toto_sleep", "C")], big="Night"), bg="night"),
+         outro()]
+    return "Learn Opposites!", "meadow", s
+
+
+def quiz():
+    q = [("red", [("apple", 1), ("banana", 1), ("grapes", 1)], "apple", "The apple! Apples can be red."),
+         ("yellow", [("strawberry", 1), ("banana", 1), ("grapes", 1)], "banana", "The banana! Bananas are yellow."),
+         ("purple", [("apple", 1), ("banana", 1), ("grapes", 1)], "grapes", "The grapes! Grapes can be purple.")]
+    s = [intro(), sc("milo", "It's quiz time! Are you ready?")]
+    for i, (col, row, ans, line) in enumerate(q):
+        s.append(sc(spk(i), f"Which one is {col}? Think, think, think!", props=row, big=col.title(), tc=PALETTE[col]))
+        s.append(sc(spk(i + 1), line, props=(ans, 1), big=col.title(), tc=PALETTE[col]))
+    s.append(sc("toto", "You are so smart! You win a trophy!", props=("trophy", 1)))
+    s.append(outro())
+    return "Fruit Color Quiz!", "meadow", s
+
+
+def rainbow_colors():
+    cols = ["red", "orange", "yellow", "green", "blue", "purple"]
+    s = [intro(), sc("bibi", "Look at the sky! It's a rainbow!", props=("rainbow", 1, "big"))]
+    for i, c in enumerate(cols):
+        s.append(sc(spk(i), f"{c.title()}! {c.title()} is in the rainbow!", props=("rainbow", 1, "big"),
+                    big=c.title(), tc=PALETTE[c]))
+    s.append(sc("milo", "Red, orange, yellow, green, blue, and purple!", props=("rainbow", 1, "big")))
+    s.append(outro())
+    return "Rainbow Colors!", "rainbow", s
+
+
+def music():
+    s = [intro(),
+         sc("milo", "It's music time! Let's sing!", props=[("note_pink", 1), ("note_orange", 1), ("note_blue", 1)]),
+         sc("milo", "One note! La!", props=("note_pink", 1), big="1"),
+         sc("bibi", "Two notes! La, la!", props=("note_orange", 2), big="2"),
+         sc("toto", "Three notes! La, la, la!", props=("note_blue", 3), big="3"),
+         sc("milo", "Clap, clap, clap to the beat!", chars=[("milo_cheer", "C")]),
+         sc("bibi", "Dance, dance, dance!", chars=[("bibi_dance", "C")]),
+         sc("toto", "Sing slowly. Laaaa, laaaa.", chars=[("toto_giggle", "C")]),
+         sc("milo", "Everybody sing together!", chars=[("milo_cheer", "L"), ("bibi_joy", "C"), ("toto_cheer", "R")]),
+         outro()]
+    return "Music Time!", "river", s
+
+
+def magic():
+    s = [intro(),
+         sc("bibi", "I have a magic wand!", props=("wand", 1, "big")),
+         sc("bibi", "Abracadabra!", props=[("sparkles", 1)]),
+         sc("milo", "Wow! A butterfly!", props=("butterfly", 1)),
+         sc("bibi", "Magic flowers! One, two, three!", props=("flower_pink", 3), big="3"),
+         sc("toto", "Magic takes a little time.", chars=[("toto_walk", "C")]),
+         sc("bibi", "Abracadabra! A rainbow!", props=("rainbow", 1, "big")),
+         sc("milo", "And a shiny smiling star!", props=("smile_star", 1)),
+         sc("toto", "Magic is fun with friends!", chars=[("toto_cheer", "C")]),
+         outro()]
+    return "Bibi's Magic Wand!", "castle", s
+
+
+def goodnight():
+    s = [intro(),
+         sc("milo", "The sun went down. It is night time.", chars=[("milo_sit", "C")]),
+         sc("bibi", "Time to get ready for bed.", chars=[("bibi_sit", "C")]),
+         sc("toto", "I am sleepy. Yawn.", chars=[("toto_sleep", "C")]),
+         sc("milo", "Let's count sleepy stars. One star!", props=("star", 1), big="1"),
+         sc("bibi", "Two stars!", props=("star", 2), big="2"),
+         sc("toto", "Three sleepy stars.", props=("star", 3), big="3"),
+         sc("milo", "Good night, Milo. Good night, Bibi. Good night, Toto.",
+            chars=[("milo_sit", "L"), ("bibi_sit", "C"), ("toto_sleep", "R")]),
+         sc("bibi", "Sweet dreams, everyone.", props=[("sparkles", 1)]),
+         outro()]
+    return "Good Night Little Friends", "night", s
+
+
+EPISODES = [
+    lambda: counting("Count to 5 with Apples!", "meadow", "apple", "apple", "apples", 5),
+    lambda: colors("Learn Colors with Bibi!", "meadow", [("red", "apple"), ("yellow", "banana"), ("purple", "grapes"),
+                                                       ("pink", "lollipop"), ("orange", "flower_orange"), ("green", "flower_green")]),
+    lambda: counting("Count to 10 with Stars!", "night", "star", "star", "stars", 10),
+    lambda: feelings("Feelings with Milo!", "meadow", "milo"),
+    lambda: letters("ABC Letters A to K!", "forest", [("A", "apple", "Apple"), ("B", "ball", "Ball"), ("C", "crown", "Crown"),
+                                                      ("D", "diamond", "Diamond"), ("F", "flower_pink", "Flower"),
+                                                      ("G", "gift", "Gift"), ("H", "heart", "Heart"), ("K", "key", "Key")]),
+    lambda: counting("Count to 10 with Hearts!", "castle", "heart", "heart", "hearts", 10),
+    lambda: shapes("Learn Shapes with Toto!", "meadow"),
+    treasure,
+    lambda: feelings("Feelings with Bibi!", "castle", "bibi"),
+    lambda: counting("Count to 5 with Strawberries!", "river", "strawberry", "strawberry", "strawberries", 5),
+    lambda: letters("ABC Letters L to W!", "castle", [("L", "lollipop", "Lollipop"), ("M", "note_blue", "Music"),
+                                                     ("R", "rainbow", "Rainbow"), ("S", "sun", "Sun"),
+                                                     ("T", "trophy", "Trophy"), ("W", "wand", "Wand"),
+                                                     ("B", "butterfly", "Butterfly"), ("C", "chest", "Chest")]),
+    sharing,
+    dance,
+    lambda: counting("Count to 5 with Gifts!", "castle", "gift", "gift", "gifts", 5),
+    opposites,
+    quiz,
+    rainbow_colors,
+    music,
+    magic,
+    goodnight,
+    lambda: feelings("Feelings with Toto!", "forest", "toto"),
+]
+
+
+# ================= video =================
 def run(cmd):
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -147,40 +658,98 @@ def duration(path):
     return float(out.stdout.strip())
 
 
-async def tts(text, path):
-    await edge_tts.Communicate(text, VOICE, rate="-5%", pitch="+8Hz").save(str(path))
+async def tts(text, path, who="milo"):
+    voice, rate, pitch = VOICES[who]
+    await edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).save(str(path))
+
+
+def render_scene(scene, idx, dur, mp3, work, clip, ep_bg):
+    bg = background(scene.get("bg") or ep_bg)
+    props = prop_layout(scene.get("props"))
+    busy = bool(props or scene.get("big") or scene.get("logo"))
+    chars = char_layout(scene["chars"], busy)
+    if scene.get("logo"):
+        chars = [(k, x, 380) for k, x, _ in chars]
+    big = text_img(scene["big"], 170 if len(scene["big"]) <= 4 else 120, scene.get("tc") or INK) if scene.get("big") else None
+    cap = text_img(scene["caption"], 100, INK) if scene.get("caption") else None
+    gap = min(0.25, 1.3 / max(1, len(props)))
+    t_item = [0.45 + i * gap for i in range(len(props))]
+    sfx = work / f"s{idx}_sfx.wav"
+    make_sfx([0.05] + t_item, dur, sfx)
+    rng = random.Random(idx)
+    stars = [(rng.randint(30, W - 30), rng.randint(40, 120), rng.random() * 6) for _ in range(9)]
+
+    proc = subprocess.Popen(
+        ["ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
+         "-i", str(mp3), "-i", str(sfx),
+         "-filter_complex", "[1:a]apad[v];[v][2:a]amix=inputs=2:duration=longest:normalize=0[a]",
+         "-map", "0:v", "-map", "[a]", "-t", f"{dur:.2f}", "-c:v", "libx264", "-preset", "veryfast",
+         "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "44100", "-ac", "2", str(clip)],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for fi in range(int(dur * FPS)):
+        t = fi / FPS
+        frame = bg.copy()
+        d = ImageDraw.Draw(frame)
+        for sx, sy, ph in stars:  # twinkling sparkles
+            r = 5 + 6 * (0.5 + 0.5 * math.sin(t * 4 + ph))
+            d.polygon(star_pts(sx, sy, r), fill=(255, 240, 150))
+        if scene.get("logo"):
+            paste_center(frame, logo_img(), W / 2, 300, ease(min(1, t / 0.5)))
+        if big is not None:
+            paste_center(frame, big, W / 2, 170, ease(min(1, t / 0.4)) * (1 + 0.04 * math.sin(t * 8)))
+        if cap is not None and t > 0.6:
+            paste_center(frame, cap, W / 2, 310, ease(min(1, (t - 0.6) / 0.35)))
+        for i, (key, x, y, mw, mh) in enumerate(props):  # items pop in, then bounce
+            if t < t_item[i]:
+                continue
+            e = t - t_item[i]
+            img = scaled(key, mw, mh, cap=3.2)
+            dy = math.sin(e * 7 + i) * 9 * min(1, e)
+            paste_center(frame, img, x, y + dy, ease(min(1, e / 0.35)))
+        for i, (key, x, h) in enumerate(chars):  # characters bounce
+            is_head = key.split("_")[-1] in HEADS
+            img = scaled(key, {1: 640, 2: 330, 3: 225}[min(len(chars), 3)], h, cap=3.6 if is_head else 3.0)
+            speaker = (key.split("_")[0] == scene["who"]) or len(chars) == 1
+            bounce = abs(math.sin(t * 5 + i)) * (14 if speaker else 4)
+            sc_ = ease(min(1, max(0.0, (t - 0.05 * i) / 0.4)))
+            paste_bottom(frame, img, x, 1240 - bounce, sc_)
+        proc.stdin.write(frame.tobytes())
+    proc.stdin.close()
+    if proc.wait() != 0:
+        raise RuntimeError("ffmpeg failed while rendering a scene")
 
 
 def build(day):
-    title, scenes = TOPICS[day % len(TOPICS)]()
+    n = len(EPISODES)
+    ROT[0] = (day // n) % 3
+    title, ep_bg, scenes = EPISODES[day % n]()
     work = OUT / f"day{day:04d}"
     work.mkdir(parents=True, exist_ok=True)
     clips = []
-    for i, sc in enumerate(scenes):
-        png, mp3, clip = work / f"s{i}.png", work / f"s{i}.mp3", work / f"s{i}.mp4"
-        make_frame(sc, i, png)
-        asyncio.run(tts(sc["say"], mp3))
-        dur = max(duration(mp3) + 0.5, 2.4)
-        run(["ffmpeg", "-y", "-loop", "1", "-i", str(png), "-i", str(mp3), "-af", "apad",
-             "-t", f"{dur:.2f}", "-r", "30", "-c:v", "libx264", "-pix_fmt", "yuv420p",
-             "-c:a", "aac", "-ar", "44100", "-ac", "2", str(clip)])
+    for i, scn in enumerate(scenes):
+        mp3, clip = work / f"s{i}.mp3", work / f"s{i}.mp4"
+        asyncio.run(tts(scn["say"], mp3, scn["who"]))
+        dur = max(duration(mp3) + 0.5, MIN_SCENE)
+        render_scene(scn, i, dur, mp3, work, clip, ep_bg)
         clips.append(clip)
     lst = work / "list.txt"
     lst.write_text("".join(f"file '{c.name}'\n" for c in clips))
     joined = work / "joined.mp4"
     run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(joined)])
     final = work / "final.mp4"
-    music = sorted((ROOT / "music").glob("*.mp3")) if (ROOT / "music").exists() else []
-    if music:
-        run(["ffmpeg", "-y", "-i", str(joined), "-stream_loop", "-1", "-i", str(random.choice(music)),
-             "-filter_complex", "[1:a]volume=0.10[m];[0:a][m]amix=inputs=2:duration=first[a]",
-             "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-shortest", str(final)])
+    mp3s = sorted((ROOT / "music").glob("*.mp3")) if (ROOT / "music").exists() else []
+    if mp3s:
+        music_file = random.choice(mp3s)
     else:
-        joined.replace(final)
+        music_file = work / "music.wav"
+        make_music(music_file)
+    run(["ffmpeg", "-y", "-i", str(joined), "-stream_loop", "-1", "-i", str(music_file),
+         "-filter_complex", "[1:a]volume=0.16[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
+         "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-shortest", str(final)])
     total = duration(final)
     print(f"Built {final} ({total:.1f}s) - {title}")
-    if not 25 <= total <= 45:
-        print("WARNING: length is outside the 30-40s target; adjust scene count or minimum scene time.")
+    if not 30 <= total <= 59:
+        print("WARNING: length is outside the 30-59s target.")
     return title, final
 
 
@@ -206,7 +775,7 @@ def upload(title, video):
     yt = gbuild("youtube", "v3", credentials=creds)
     body = {
         "snippet": {"title": f"{title} #shorts", "categoryId": "27",
-                    "description": "Fun learning for toddlers and preschoolers! New video every day.\n#shorts #kids #learning",
+                    "description": "Join Milo, Bibi and Toto in Little Wonder World! Sing, learn, play and explore. A new video every day.\n#shorts #kids #learning #LittleWonderWorld",
                     "tags": ["kids", "toddler", "learning", "shorts"]},
         "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": True,
                    "containsSyntheticMedia": True},
@@ -216,10 +785,23 @@ def upload(title, video):
     print("Uploaded: https://youtube.com/watch?v=" + r["id"])
 
 
+# The first episode is uploaded on START_DATE, the next one the day after, and so on.
+# After the last episode the script stops and does not upload anything more.
+START_DATE = datetime.date(2026, 12, 20)
+
+
+def episode_index(today=None):
+    today = today or datetime.date.today()
+    return max(0, (today - START_DATE).days)
+
+
 if __name__ == "__main__":
-    import datetime
     mode = sys.argv[1] if len(sys.argv) > 1 else "make"
-    day = datetime.date.today().toordinal()  # a new topic every day, no saved state needed
+    day = episode_index()
+    if day >= len(EPISODES):
+        print(f"All {len(EPISODES)} episodes are finished. Nothing to upload today. "
+              "(Add more episodes, or change START_DATE, to keep going.)")
+        sys.exit(0)
     title, video = build(day)
     if mode == "upload":
         upload(title, video)
