@@ -1,11 +1,22 @@
-name: Daily kids video
+name: Little Wonder World - daily videos
 on:
   schedule:
     - cron: "0 1 * * *"
+    - cron: "0 9 * * *"
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Upload even if 2 videos were already uploaded today (true or false)"
+        default: "false"
+permissions:
+  contents: write
+concurrency:
+  group: upload
+  cancel-in-progress: false
 jobs:
   make-and-upload:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -13,8 +24,19 @@ jobs:
           python-version: "3.12"
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
       - run: pip install -r requirements.txt
-      - run: python kids_daily.py upload
+      - name: Make and upload one video
+        run: python kids_daily.py upload
         env:
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          YT_API_KEY: ${{ secrets.YT_API_KEY }}
+          FORCE_UPLOAD: ${{ github.event.inputs.force }}
+      - name: Save the upload log
+        if: always()
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add state || true
+          git diff --cached --quiet || (git commit -m "Update upload log" && git pull --rebase && git push)
