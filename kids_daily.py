@@ -16,7 +16,7 @@ sheet.png next to this file.
 import asyncio, datetime, math, random, subprocess, sys, wave
 from pathlib import Path
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageOps, ImageChops, ImageEnhance
 from scipy import ndimage as ndi
 import edge_tts
 
@@ -316,6 +316,70 @@ def draw_sprite(frame, img, x, y, sx=1.0, sy=1.0, ang=0.0, bottom=False, flip=Fa
     px = int(max(6, min(W - im.width - 6, x - im.width / 2)))
     py = int(y - im.height) if bottom else int(y - im.height / 2)
     frame.paste(im, (px, py), im)
+
+
+_bg_big = {}
+
+
+def background_big(name):
+    """Background a bit larger than the screen, so it can drift behind the characters (parallax)."""
+    if name not in _bg_big:
+        bg, night = background(name)
+        _bg_big[name] = (bg.resize((int(W * 1.12), int(H * 1.12)), Image.BICUBIC), night)
+    return _bg_big[name]
+
+
+_vig = None
+
+
+def vignette():
+    global _vig
+    if _vig is None:
+        yy, xx = np.mgrid[0:H, 0:W]
+        d = np.sqrt(((xx - W / 2) / (W / 2)) ** 2 + ((yy - H / 2) / (H / 2)) ** 2) / 1.414
+        m = 1 - 0.28 * np.clip(d, 0, 1) ** 2.2
+        _vig = Image.fromarray((np.stack([m, m, m], axis=2) * 255).astype(np.uint8), "RGB")
+    return _vig
+
+
+_speed = None
+
+
+def speed_lines():
+    global _speed
+    if _speed is None:
+        img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        cx, cy, rng = W / 2, H * 0.55, random.Random(7)
+        for _ in range(46):
+            a, w = rng.uniform(0, 2 * math.pi), rng.uniform(0.01, 0.025)
+            r0 = rng.uniform(380, 520)
+            r1 = r0 + rng.uniform(380, 700)
+            d.polygon([(cx + r0 * math.cos(a - w), cy + r0 * math.sin(a - w)),
+                       (cx + r1 * math.cos(a), cy + r1 * math.sin(a)),
+                       (cx + r0 * math.cos(a + w), cy + r0 * math.sin(a + w))], fill=(255, 255, 255, 150))
+        _speed = img
+    return _speed
+
+
+_padded = {}
+
+
+def sway(img, t, amp, phase=0.0, strips=12, pad=12):
+    """Make hair, ears and clothes flutter: the top of the picture moves more than the bottom."""
+    key = id(img)
+    if key not in _padded:
+        p = Image.new("RGBA", (img.width + 2 * pad, img.height), (0, 0, 0, 0))
+        p.paste(img, (pad, 0))
+        _padded[key] = (p, img)          # keep a reference so the id stays valid
+    p = _padded[key][0]
+    w, h = p.size
+    data = []
+    for i in range(strips):
+        y0, y1 = int(h * i / strips), int(h * (i + 1) / strips)
+        dx = amp * (1 - i / strips) ** 1.6 * math.sin(t * 5 + phase - i * 0.35)
+        data.append(((0, y0, w, y1), (dx, y0, dx, y1, w + dx, y1, w + dx, y0)))
+    return p.transform((w, h), Image.MESH, data, Image.BILINEAR)
 
 
 def audio_env(mp3, n):
@@ -704,7 +768,7 @@ async def tts(text, path, who="milo"):
 
 
 def render_scene(scene, idx, dur, mp3, work, clip, ep_bg):
-    bg, night = background(scene.get("bg") or ep_bg)
+    bg_big, night = background_big(scene.get("bg") or ep_bg)
     props = prop_layout(scene.get("props"))
     busy = bool(props or scene.get("big") or scene.get("logo"))
     chars = char_layout(scene["chars"], busy)
@@ -719,8 +783,12 @@ def render_scene(scene, idx, dur, mp3, work, clip, ep_bg):
     n_frames = int(dur * FPS)
     env = audio_env(mp3, n_frames)
     rng = random.Random(idx)
-    stars = [(rng.randint(30, W - 30), rng.randint(40, 120), rng.random() * 6) for _ in range(9)]
+    sparkles = [(rng.random() * W, rng.random() * H, rng.uniform(30, 80), rng.uniform(0, 6), rng.uniform(5, 10)) for _ in range(14)]
+    bokeh = [(rng.random() * W, rng.random() * H, rng.uniform(20, 46), rng.uniform(15, 40), rng.uniform(0, 6)) for _ in range(8)]
     clouds = [(rng.randint(0, W), rng.randint(110, 330), rng.uniform(0.7, 1.2), rng.uniform(8, 18)) for _ in range(3)]
+    punches = [0.05] + t_item
+    white = Image.new("RGB", (W, H), (255, 255, 255))
+    vig = vignette()
 
     proc = subprocess.Popen(
         ["ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
@@ -731,24 +799,31 @@ def render_scene(scene, idx, dur, mp3, work, clip, ep_bg):
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for fi in range(n_frames):
         t = fi / FPS
-        frame = bg.copy()
+        # background drifts slowly behind the characters (parallax)
+        ox = (bg_big.width - W) / 2 * (1 + 0.9 * math.sin(t * 0.5 + idx))
+        oy = (bg_big.height - H) / 2 * (1 + 0.5 * math.sin(t * 0.4 + idx * 0.7))
+        frame = bg_big.crop((int(ox), int(oy), int(ox) + W, int(oy) + H))
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        od = ImageDraw.Draw(ov)
+        for bx, by, br, sp, ph in bokeh:                    # soft floating light dots
+            y = (by - t * sp) % (H + 200) - 100
+            x = bx + 30 * math.sin(t * 0.6 + ph)
+            od.ellipse([x - br, y - br, x + br, y + br], fill=(255, 255, 255, 40))
+        frame.paste(ov, (0, 0), ov)
         d = ImageDraw.Draw(frame)
         if not night:
-            for x0, y, sc_, sp in clouds:  # drifting clouds
+            for x0, y, sc_, sp in clouds:                    # drifting clouds
                 x = ((x0 + t * sp) % (W + 400)) - 200
                 for dx, dy, rx, ry in [(-40, 10, 50, 30), (0, -10, 60, 40), (45, 10, 50, 30), (0, 15, 80, 28)]:
                     d.ellipse([x + (dx - rx) * sc_, y + (dy - ry) * sc_, x + (dx + rx) * sc_, y + (dy + ry) * sc_],
                               fill=(255, 255, 255))
-        for sx, sy, ph in stars:  # twinkling sparkles
-            r = 5 + 6 * (0.5 + 0.5 * math.sin(t * 4 + ph))
-            d.polygon(star_pts(sx, sy, r), fill=(255, 240, 150))
         if scene.get("logo"):
             paste_center(frame, logo_img(), W / 2, 300, ease(min(1, t / 0.5)))
         if big is not None:
             paste_center(frame, big, W / 2, 170, ease(min(1, t / 0.4)) * (1 + 0.04 * math.sin(t * 8)))
         if cap is not None and t > 0.6:
             paste_center(frame, cap, W / 2, 310, ease(min(1, (t - 0.6) / 0.35)))
-        for i, (key, x, y, mw, mh) in enumerate(props):  # items pop in, then float and wiggle
+        for i, (key, x, y, mw, mh) in enumerate(props):  # items pop in, float, wiggle, sparkle
             if t < t_item[i]:
                 continue
             e = t - t_item[i]
@@ -756,6 +831,13 @@ def render_scene(scene, idx, dur, mp3, work, clip, ep_bg):
             pop = ease(min(1, e / 0.35))
             dy = math.sin(e * 7 + i) * 9 * min(1, e)
             draw_sprite(frame, img, x, y + dy, pop, pop, 6 * math.sin(e * 4 + i) * min(1, e))
+            if e < 0.45:                                      # little star burst when it appears
+                p = e / 0.45
+                for k in range(6):
+                    ang = k * math.pi / 3 + i
+                    rr = 30 + 80 * p
+                    d.polygon(star_pts(x + rr * math.cos(ang), y + dy + rr * math.sin(ang), 11 * (1 - p) + 2),
+                              fill=(255, 240, 150))
         for i, (key, x, h) in enumerate(chars):  # the friends move
             who_key = key.split("_")[0]
             speaker = (who_key == scene["who"]) or len(chars) == 1
@@ -765,6 +847,7 @@ def render_scene(scene, idx, dur, mp3, work, clip, ep_bg):
                 key = group[(group.index(key) + int(t / 0.6)) % len(group)]
             is_head = key.split("_")[-1] in HEADS
             img = scaled(key, {1: 640, 2: 330, 3: 225}[min(len(chars), 3)], h, cap=3.6 if is_head else 3.0)
+            img = sway(img, t, (4 + 7 * e) if speaker else 3, i)  # hair / ears / clothes flutter
             en = ease(min(1, max(0.0, (t - 0.08 * i) / 0.55)))          # slide / drop in
             bx, by = x, 1240.0
             if x < W / 3 and len(chars) > 1:
@@ -786,6 +869,32 @@ def render_scene(scene, idx, dur, mp3, work, clip, ep_bg):
                 flip = math.cos(t * 1.4) < 0
                 by -= abs(math.sin(t * 7)) * 14
             draw_sprite(frame, img, bx, by, sx_, sy_, ang, bottom=True, flip=flip)
+        for sx, sy, spd, ph, sz in sparkles:                     # falling sparkles
+            yy = (sy + t * spd) % (H + 40) - 20
+            xx = sx + 25 * math.sin(t * 1.3 + ph)
+            d.polygon(star_pts(xx, yy, sz * (0.6 + 0.4 * math.sin(t * 5 + ph))), fill=(255, 250, 200))
+        if t < 0.32:                                              # anime speed lines at the start of a scene
+            f = 1 - t / 0.32
+            sl = speed_lines().copy()
+            sl.putalpha(sl.getchannel("A").point(lambda v: int(v * f)))
+            frame.paste(sl, (0, 0), sl)
+        if t < 0.12:                                              # quick flash
+            frame = Image.blend(frame, white, 0.45 * (1 - t / 0.12))
+        # camera: slow push-in, a little handheld drift, and a small punch on every pop
+        punch = sum(0.02 * math.exp(-(t - tp) * 9) for tp in punches if t >= tp)
+        zoom = 1.0 + 0.045 * (t / dur) + punch
+        if zoom > 1.002:
+            w2, h2 = int(W * zoom), int(H * zoom)
+            big_f = frame.resize((w2, h2), Image.BILINEAR)
+            cx = int((w2 - W) / 2 + 6 * math.sin(t * 0.8 + idx))
+            cy = int((h2 - H) * 0.7)
+            frame = big_f.crop((cx, cy, cx + W, cy + H))
+        # finishing look: soft glow, richer colour, gentle vignette
+        small = frame.resize((W // 4, H // 4), Image.BILINEAR).filter(ImageFilter.GaussianBlur(4))
+        glow = small.resize((W, H), Image.BILINEAR).point(lambda v: int(v * 0.22))
+        frame = ImageChops.screen(frame, glow)
+        frame = ImageEnhance.Color(frame).enhance(1.12)
+        frame = ImageChops.multiply(frame, vig)
         proc.stdin.write(frame.tobytes())
     proc.stdin.close()
     if proc.wait() != 0:
