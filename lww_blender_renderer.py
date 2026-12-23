@@ -1,6 +1,6 @@
 # Little Wonder World - procedural 3D renderer for Blender 3.6+
 # Run by kids_daily.py; do not run directly unless supplying JSON arguments.
-import bpy, sys, json, math, os
+import bpy, sys, json, math, os, subprocess
 from mathutils import Vector
 
 args = sys.argv[sys.argv.index('--')+1:] if '--' in sys.argv else []
@@ -17,7 +17,13 @@ for datablocks in (bpy.data.meshes,bpy.data.curves,bpy.data.materials,bpy.data.c
 scene=bpy.context.scene; scene.render.engine='BLENDER_EEVEE_NEXT' if hasattr(bpy.types,'EEVEE_NEXT') else 'BLENDER_EEVEE'
 scene.render.resolution_x=720; scene.render.resolution_y=1280; scene.render.resolution_percentage=100
 scene.render.fps=FPS; scene.frame_start=1; scene.frame_end=max(2,int(DUR*FPS))
-scene.render.image_settings.file_format='FFMPEG'; scene.render.ffmpeg.format='MPEG4'; scene.render.ffmpeg.codec='H264'; scene.render.ffmpeg.constant_rate_factor='MEDIUM'; scene.render.filepath=OUT
+# Render PNG frames, then encode with the system FFmpeg. This works with Blender 5.x,
+# where the old FFMPEG image output format is no longer available.
+FRAME_DIR=os.path.join(os.path.dirname(os.path.abspath(OUT)), 'blender_frames_'+str(os.getpid()))
+os.makedirs(FRAME_DIR, exist_ok=True)
+scene.render.image_settings.file_format='PNG'
+scene.render.image_settings.color_mode='RGB'
+scene.render.filepath=os.path.join(FRAME_DIR, 'frame_')
 scene.render.film_transparent=False
 scene.world.color=(0.55,0.65,0.8)
 scene.view_settings.view_transform='Standard'
@@ -191,7 +197,9 @@ for who,root,mouth,arms in rigs:
 for f in range(1,scene.frame_end+1):
     scene.frame_set(f)
     cam.location.x=.16*math.sin((f/FPS)*.5); cam.keyframe_insert(data_path='location',frame=f) if f in (1,scene.frame_end) else None
-scene.render.image_settings.color_mode='RGB'
-scene.render.ffmpeg.audio_codec='NONE'
 scene.frame_set(1)
 bpy.ops.render.render(animation=True)
+# Encode the rendered image sequence into the silent MP4 expected by kids_daily.py.
+pattern=os.path.join(FRAME_DIR, 'frame_%04d.png')
+cmd=['ffmpeg','-y','-framerate',str(FPS),'-i',pattern,'-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p','-movflags','+faststart',OUT]
+subprocess.run(cmd, check=True)
