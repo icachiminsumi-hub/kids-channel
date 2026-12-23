@@ -8,14 +8,19 @@ if len(args) != 2:
     raise SystemExit('Usage: blender -b -P lww_blender_renderer.py -- scene.json output.mp4')
 with open(args[0], 'r', encoding='utf-8') as f: DATA=json.load(f)
 OUT=args[1]
-DUR=float(DATA['duration']); FPS=int(DATA.get('fps',30)); WHO=DATA.get('who','milo')
+DUR=float(DATA['duration']); FPS=15; WHO=DATA.get('who','milo')  # optimized render rate
 CHARS=DATA.get('chars',[]); PROPS=DATA.get('props',[]); BG=DATA.get('bg','meadow')
 
 bpy.ops.object.select_all(action='SELECT'); bpy.ops.object.delete(use_global=False)
 for datablocks in (bpy.data.meshes,bpy.data.curves,bpy.data.materials,bpy.data.cameras,bpy.data.lights):
     pass
 scene=bpy.context.scene; scene.render.engine='BLENDER_EEVEE_NEXT' if hasattr(bpy.types,'EEVEE_NEXT') else 'BLENDER_EEVEE'
-scene.render.resolution_x=720; scene.render.resolution_y=1280; scene.render.resolution_percentage=100
+scene.render.resolution_x=540; scene.render.resolution_y=960; scene.render.resolution_percentage=100
+# Lower Eevee temporal samples to reduce CPU render time while retaining real 3D geometry.
+if hasattr(scene, 'eevee') and hasattr(scene.eevee, 'taa_render_samples'):
+    scene.eevee.taa_render_samples=16
+if hasattr(scene, 'eevee') and hasattr(scene.eevee, 'taa_samples'):
+    scene.eevee.taa_samples=16
 scene.render.fps=FPS; scene.frame_start=1; scene.frame_end=max(2,int(DUR*FPS))
 # Render PNG frames, then encode with the system FFmpeg. This works with Blender 5.x,
 # where the old FFMPEG image output format is no longer available.
