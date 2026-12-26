@@ -10,11 +10,10 @@ YouTube as "made for kids".
 Usage:
     python kids_daily.py make      # build today's episode only (check it first!)
     python kids_daily.py upload    # build today's episode and upload it
-Requires: Blender 3.6+ (blender on PATH), ffmpeg + ffprobe on PATH, pip install -r requirements.txt.
-Keep lww_blender_renderer.py next to this file. sheet.png is retained for existing episode metadata, but
-3D characters and environments are generated as real Blender geometry.
+Requires: ffmpeg + ffprobe on PATH, pip install -r requirements.txt, and
+sheet.png next to this file.
 """
-import asyncio, datetime, math, random, subprocess, sys, wave, shutil, json, os
+import asyncio, datetime, math, random, subprocess, sys, wave
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageOps, ImageChops, ImageEnhance
@@ -768,7 +767,7 @@ async def tts(text, path, who="milo"):
     await edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).save(str(path))
 
 
-def render_scene_2d(scene, idx, dur, mp3, work, clip, ep_bg):
+def render_scene(scene, idx, dur, mp3, work, clip, ep_bg):
     bg_big, night = background_big(scene.get("bg") or ep_bg)
     props = prop_layout(scene.get("props"))
     busy = bool(props or scene.get("big") or scene.get("logo"))
@@ -900,36 +899,6 @@ def render_scene_2d(scene, idx, dur, mp3, work, clip, ep_bg):
     proc.stdin.close()
     if proc.wait() != 0:
         raise RuntimeError("ffmpeg failed while rendering a scene")
-
-
-
-def render_scene(scene, idx, dur, mp3, work, clip, ep_bg):
-    """Render a true 3D scene with Blender, then combine the existing voices and SFX."""
-    blender = os.environ.get("BLENDER_BIN") or shutil.which("blender")
-    if not blender:
-        raise SystemExit("3D rendering needs Blender 3.6+ installed. Install Blender and make sure 'blender' is on PATH, or set BLENDER_BIN to blender.exe. No 2D sticker fallback is used.")
-    props = prop_layout(scene.get("props"))
-    # pass only semantic prop names; positions are recreated in 3D
-    prop_keys = [p[0] for p in props]
-    chars = [c[0] for c in scene["chars"]]
-    payload = {"duration": float(dur), "fps": FPS, "who": scene.get("who", "milo"),
-               "chars": chars, "props": prop_keys, "bg": scene.get("bg") or ep_bg,
-               "big": scene.get("big") or "", "caption": scene.get("caption") or ""}
-    data_file = work / f"s{idx}_3d_scene.json"
-    silent = work / f"s{idx}_3d_silent.mp4"
-    data_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    renderer = ROOT / "lww_blender_renderer.py"
-    if not renderer.exists():
-        raise SystemExit("lww_blender_renderer.py is missing. Keep it beside kids_daily.py.")
-    cmd = [blender, "-b", "-t", str(max(1, (os.cpu_count() or 2)-1)), "-P", str(renderer), "--", str(data_file), str(silent)]
-    print("Rendering 3D scene with Blender...")
-    subprocess.run(cmd, check=True)
-    sfx = work / f"s{idx}_sfx.wav"
-    make_sfx([0.05] + [0.45 + i*0.22 for i in range(len(prop_keys))], dur, sfx)
-    subprocess.run(["ffmpeg", "-y", "-i", str(silent), "-i", str(mp3), "-i", str(sfx),
-        "-filter_complex", "[1:a]apad[v];[v][2:a]amix=inputs=2:duration=longest:normalize=0[a]",
-        "-map", "0:v", "-map", "[a]", "-t", f"{dur:.2f}", "-c:v", "libx264", "-preset", "veryfast",
-        "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", str(SR), "-ac", "2", str(clip)], check=True)
 
 
 def build(day):
